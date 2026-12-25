@@ -21,8 +21,13 @@
 # done offline by a throwaway helper VM: boot the tribblix ISO live, attach the
 # built image as a data disk, import its rpool, fetch the generic libc from the
 # package repo, and copy it over the frozen one. Raw qemu (no libvirt); the live
-# ISO is driven over VNC with vncdotool, syncing on screen text (OCR) at the two
-# slow/variable points (boot->login, package download) and short sleeps elsewhere.
+# ISO is driven over VNC with vncdotool, syncing on screen text (OCR) while it
+# boots, on the helper's serial port for the download and the final result, and
+# on short sleeps elsewhere.
+#
+# Whenever the generic libc did not get into the image the hook exits 1, which
+# fails the build: such an image boots on the build host's CPU family only, and
+# the verify boot runs on that same host, so it would not notice.
 #
 # Standalone test:  FZ_ISO=x.iso FZ_QCOW=y.qcow2 bash host_finalizeImage.sh
 finalizeImage() {
@@ -44,11 +49,11 @@ finalizeImage() {
   local cap="/tmp/${vmname}.cap.png"
 
   if [ ! -e "$iso" ] || [ ! -e "$qcow" ]; then
-    echo "finalizeImage: need ISO ($iso) and qcow2 ($qcow); skipping"
-    return 0
+    echo "finalizeImage: ERROR: need ISO ($iso) and qcow2 ($qcow)"
+    return 1
   fi
-  command -v qemu-system-x86_64 >/dev/null || { echo "finalizeImage: no qemu, skip"; return 0; }
-  command -v vncdotool >/dev/null || { echo "finalizeImage: no vncdotool, skip"; return 0; }
+  command -v qemu-system-x86_64 >/dev/null || { echo "finalizeImage: ERROR: no qemu"; return 1; }
+  command -v vncdotool >/dev/null || { echo "finalizeImage: ERROR: no vncdotool"; return 1; }
 
   echo "finalizeImage: restoring generic libc via ISO helper (accel=$accel vnc=$vnc qcow=$qcow)"
   pkill -9 -f "$vmname" 2>/dev/null || true
@@ -63,8 +68,7 @@ finalizeImage() {
     -vnc "$vnc" \
     -serial file:"$serlog" \
     -monitor "telnet:127.0.0.1:${monport},server,nowait" \
-    -daemonize
-  echo "finalizeImage: qemu rc=$?"
+    -daemonize || { echo "finalizeImage: ERROR: qemu did not start (rc=$?)"; return 1; }
 
   local V="vncdotool -s ${vnc}"
   _fzt(){ $V --force-caps type "$1" >/dev/null 2>&1; $V key enter >/dev/null 2>&1; }
@@ -90,6 +94,17 @@ finalizeImage() {
       sleep 4; t=$((t + 4))
     done
     echo "finalizeImage: TIMEOUT for '$text' after ${max}s (continuing)"; return 1
+  }
+  # Wait up to $2 s until the helper has written a line matching $1 to its serial
+  # port (/dev/term/a there, $serlog here). Only command output gets there, so
+  # neither a typed command nor an OCR misread can pass for an answer.
+  _fzsaid(){
+    local t=0
+    while [ "$t" -lt "$2" ]; do
+      grep -q -- "$1" "$serlog" && return 0
+      sleep 2; t=$((t + 2))
+    done
+    return 1
   }
 
   # --- drive the live ISO ---
@@ -118,15 +133,29 @@ finalizeImage() {
   _fzt 'BE=$(zfs list -H -o name -r rpool/ROOT | grep /ROOT/ | head -1); echo FZ_BE=$BE; zfs mount "$BE"'; sleep 4
   _fzt "echo FZ_OLD; digest -a md5 /a/lib/libc.so.1";                sleep 3
   _fzt "rm -rf /var/zap/cache; mkdir -p /a/fzc; ln -s /a/fzc /var/zap/cache"; sleep 2
-  _fzt "zap retrieve TRIBsys-library"
-  _fzwait "verified" 240           # package download + checksum (slow, variable)
-  _fzt "rm -rf /a/fzg; mkdir -p /a/fzg; unzip -o -j /a/fzc/TRIBsys-library.*.zap '*reloc/lib/libc.so.1' -d /a/fzg"; sleep 5
-  _fzt "echo FZ_GEN; digest -a md5 /a/fzg/libc.so.1";                sleep 3
-  _fzt "rm -f /a/lib/libc.so.1; cp /a/fzg/libc.so.1 /a/lib/libc.so.1"; sleep 4
-  _fzt "chmod 0755 /a/lib/libc.so.1; chown root:bin /a/lib/libc.so.1"; sleep 3
-  _fzt "echo FZ_NEW; digest -a md5 /a/lib/libc.so.1";                sleep 3
-  _fzt "rm -f /var/zap/cache; rm -rf /a/fzc /a/fzg";                 sleep 3
-  _fzt "zpool export rpool; echo FZ_DONE";                           sleep 6
+  # zap does not report a failed download in its exit status and sets no
+  # timeout, so look for its "checksum verified" line, and interrupt and repeat
+  # an attempt that has not produced the file.
+  _fzt 'fzget(){ rm -rf /a/fzg; mkdir -p /a/fzg; zap retrieve TRIBsys-library | tee /a/fzg/log'
+  _fzt 'grep "checksum verified" /a/fzg/log && unzip -o -j /a/fzc/TRIBsys-library.*.zap "*reloc/lib/libc.so.1" -d /a/fzg; }'
+  local try got="" rc=1
+  for try in 1 2 3; do
+    echo "finalizeImage: downloading TRIBsys-library (attempt $try)"
+    _fzt "fzget && echo FZ_GOT$try >/dev/term/a || echo FZ_MISSED$try >/dev/term/a"
+    _fzsaid "FZ_[A-Z]*$try" 360
+    if grep -q "FZ_GOT$try" "$serlog"; then got=1; break; fi
+    echo "finalizeImage: attempt $try failed"
+    $V key ctrl-c >/dev/null 2>&1; sleep 20
+  done
+  if [ -n "$got" ]; then
+    _fzt "echo FZ_GEN; digest -a md5 /a/fzg/libc.so.1";                sleep 3
+    # Complete the new file first, then rename it over the old one.
+    _fzt 'G=/a/fzg/libc.so.1; N=/a/lib/libc.fz; cp $G $N && cmp $G $N && chmod 0755 $N && chown root:bin $N && mv -f $N /a/lib/libc.so.1 && FZ=OK'; sleep 6
+    _fzt "echo FZ_NEW; digest -a md5 /a/lib/libc.so.1";                sleep 3
+    _fzt "rm -f /var/zap/cache; rm -rf /a/fzc /a/fzg";                 sleep 3
+    _fzt 'zpool export rpool && echo FZ_DONE_$FZ | tee /dev/term/a'
+    _fzsaid "FZ_DONE_OK" 60 && rc=0
+  fi
 
   # capture the result screen (FZ_ markers + md5s) for the build log, via
   # vncdotool (the monitor screendump proved unreliable) and OCR the FZ_ lines.
@@ -149,10 +178,9 @@ finalizeImage() {
     pgrep -f "$vmname" >/dev/null 2>&1 || { echo "finalizeImage: helper off"; break; }
   done
   pkill -9 -f "$vmname" 2>/dev/null || true
+  [ "$rc" -eq 0 ] || { echo "finalizeImage: ERROR: the generic libc is not in the image"; return 1; }
   echo "finalizeImage: done"
   return 0
 }
 
-# Isolate the hook so a transient failure here (the image is already built)
-# cannot abort the build. Runs with errexit off.
 ( set +e; finalizeImage )
